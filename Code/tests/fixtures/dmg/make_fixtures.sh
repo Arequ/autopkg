@@ -101,3 +101,19 @@ disc iso-rockridge disc -R
 disc iso-joliet disc -R -J
 disc iso-plain disc
 disc iso-deep deep -R
+
+# Two volumes, with a marker file on each.
+two() { # name, partition map, format, and what diskutil gets for each volume
+    name=$1; map=$2; format=$3; shift 3
+    hdiutil create -quiet -size 30m -layout NONE -type UDIF two.dmg
+    disk=$(hdiutil attach -nomount two.dmg | awk 'NR==1{print $1}')
+    diskutil quiet partitionDisk "$disk" "$map" "$@"
+    for volume in First Second; do echo "$volume" > "/Volumes/$volume/marker.txt"; done
+    hdiutil detach -quiet "$disk"
+    hdiutil convert -quiet two.dmg -format "$format" -ov -o "$HERE/two-$name.dmg"
+    rm two.dmg
+}
+two gpt GPT UDZO HFS+ First 10m HFS+ Second R
+two apm APM ULFO HFS+ First 10m HFS+ Second R
+two mixed GPT UDZO MS-DOS FIRST 10m HFS+ Second R
+two apfs GPT UDZO HFS+ First 10m APFS Second R

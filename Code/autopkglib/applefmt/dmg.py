@@ -21,6 +21,12 @@ from dataclasses import dataclass
 from autopkglib import log_err
 from autopkglib.applefmt.apfs import ApfsError, find_apfs_tool, list_apfs, unpack_apfs
 from autopkglib.applefmt.appledouble import SIGNATURE_PREFIX, AppleDouble
+from autopkglib.applefmt.disklayout import (
+    FoundVolume,
+    LayoutError,
+    find_volumes,
+    image_parts,
+)
 from autopkglib.applefmt.hfs import HfsError, copy_output, find_hfstar, unpack_hfs
 
 __all__ = [
@@ -47,6 +53,8 @@ _ISO_START = 16 * 2048
 # An Apple partition map has one entry per block.
 _BLOCK = 512
 _MAX_PARTITIONS = 63
+# How much of the start of each part is kept in memory while looking for volumes.
+_PART_START = 128 * 1024
 _ROCK_RIDGE = b"SP\x07\x01\xbe\xef"
 _FINDER_INFO = "com.apple.FinderInfo"
 _FORKS = ("rsrc", "com.apple.ResourceFork")
@@ -67,6 +75,8 @@ class Volume:
     path: str
     # What is at the top of it, in the order that macOS lists it.
     names: list[str]
+    # The kind of volume that was read, in the words of disklayout.
+    kind: str = ""
 
 
 @dataclass
@@ -117,9 +127,93 @@ def unpack_image(path: str, destination: str, use_apfs_tool: bool = True) -> Vol
     image = _Image(_find_tool(), os.path.abspath(path))
     apfs_tool = find_apfs_tool() if use_apfs_tool else None
     try:
-        return _unpack(image, os.path.abspath(destination), False, apfs_tool)
-    except (ApfsError, HfsError, OSError) as err:
+        found = _find_volumes(image)
+        if len(found) > 1:
+            kinds = ", ".join(volume.kind for volume in found)
+            raise DiskImageError(
+                f"The disk image does not have one volume. macOS can mount {kinds}"
+            )
+        volume = _unpack(image, os.path.abspath(destination), False, apfs_tool)
+    except (ApfsError, HfsError, LayoutError, OSError) as err:
         raise DiskImageError(f"Cannot unpack the disk image: {err}") from err
+    if not found:
+        raise DiskImageError("The disk image has no volume that macOS can mount")
+    if volume.kind != found[0].kind:
+        raise DiskImageError(
+            f"macOS mounts the {found[0].kind} volume of the disk image, "
+            f"and not the {volume.kind} volume that 7-Zip finds"
+        )
+    return volume
+
+
+def _find_volumes(image: _Image) -> list[FoundVolume]:
+    """Return the volumes on the disk, whatever the image's labels say."""
+    parts = image_parts(image.path)
+    if parts is None:
+        with open(image.path, "rb") as f:
+
+            def read_file(offset: int, size: int) -> bytes:
+                f.seek(offset)
+                return f.read(size)
+
+            return find_volumes(read_file)
+    whole = _Image(image.tool, image.path, ("-tdmg",))
+    entries = _list(whole)[1]
+    names = [entry.path for entry in entries]
+    sizes = [entry.size for entry in entries]
+    if sizes != [part.size for part in parts] or len(set(names)) != len(names):
+        raise LayoutError("7-Zip finds other parts in the disk image than macOS")
+    starts: dict[int, bytes] = {}
+
+    def read(offset: int, size: int) -> bytes:
+        data = b""
+        while size > 0:
+            index = next(
+                (n for n, p in enumerate(parts) if 0 <= offset - p.start < p.size), None
+            )
+            if index is None:
+                # Nothing is stored for the space between parts, which is empty.
+                after = [p.start for p in parts if p.start > offset]
+                if not after:
+                    break
+                chunk = bytes(min(size, min(after) - offset))
+            else:
+                part = parts[index]
+                skip = offset - part.start
+                wanted = min(size, part.size - skip)
+                if index not in starts:
+                    starts[index] = _read_part(whole, names[index], 0, _PART_START)
+                chunk = starts[index][skip : skip + wanted]
+                if len(chunk) < wanted:
+                    chunk = _read_part(whole, names[index], skip, wanted)
+                if len(chunk) < wanted:
+                    raise LayoutError("The disk image ends too early")
+            data += chunk
+            offset += len(chunk)
+            size -= len(chunk)
+        return data
+
+    return find_volumes(read, parts)
+
+
+def _read_part(image: _Image, name: str, skip: int, size: int) -> bytes:
+    """Read some of a part of a disk image, and stop 7-Zip when it is there."""
+    with subprocess.Popen(
+        image.command("x", "-so", f"-i!{name}"),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env={**os.environ, "LC_ALL": "C.UTF-8"},
+    ) as process:
+        try:
+            while skip:
+                skipped = len(process.stdout.read(min(skip, 1024**2)))
+                if not skipped:
+                    return b""
+                skip -= skipped
+            return process.stdout.read(size)
+        finally:
+            process.kill()
 
 
 def remove_image(destination: str) -> None:
@@ -446,7 +540,9 @@ def _unpack(
         folder = os.path.join(destination, _without_wildcards(match[1]))
         os.mkdir(folder)
         with _inner_volume(image, types, parts, destination) as path:
-            return Volume(folder, unpack_hfs(hfstar, path, folder, _limit(folder)))
+            return Volume(
+                folder, unpack_hfs(hfstar, path, folder, _limit(folder)), "HFS"
+            )
     if apfs_tool and kind == "APFS":
         volume = _unpack_with_apfs_tool(
             apfs_tool, image, types, parts, destination, True
@@ -490,10 +586,11 @@ def _unpack(
     _add_links(image, destination, kind, items)
     _set_modes(destination, items)
     if kind != "HFS":
-        return Volume(destination, [path for path in items if "/" not in path])
+        names = [path for path in items if "/" not in path]
+        return Volume(destination, names, kind.upper())
     # 7-Zip puts everything on an HFS+ volume in a folder with the volume's name.
     names = [path.split("/")[1] for path in items if path.count("/") == 1]
-    return Volume(_volume_folder(destination), names)
+    return Volume(_volume_folder(destination), names, kind)
 
 
 @contextmanager
@@ -554,7 +651,7 @@ def _unpack_with_apfs_tool(
                 return None
             raise
         unpack_apfs(tool, volume, destination, _limit(destination))
-    return Volume(destination, volume.names)
+    return Volume(destination, volume.names, "APFS")
 
 
 def _volume_folder(destination: str) -> str:

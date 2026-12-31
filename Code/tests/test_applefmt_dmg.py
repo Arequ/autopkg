@@ -3,6 +3,7 @@
 
 import base64
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -12,11 +13,19 @@ import tempfile
 import time
 import unicodedata
 import unittest
+import zlib
 from unittest.mock import patch
 
 from autopkglib.applefmt import dmg, hfs
 from autopkglib.applefmt.apfs import ApfsError, find_apfs_tool
 from autopkglib.applefmt.appledouble import read_appledouble
+from autopkglib.applefmt.disklayout import (
+    FoundVolume,
+    LayoutError,
+    Part,
+    find_volumes,
+    image_parts,
+)
 from autopkglib.applefmt.dmg import (
     DiskImageError,
     Volume,
@@ -435,6 +444,58 @@ class TestUnpackImage(DmgTestCase):
                     unpack_image(make(), self.destination)
                 self.assertEqual(os.listdir(self.destination), [])
 
+    def relabel(self, name: str, *labels: tuple[bytes, bytes]) -> str:
+        """Change the names that an image gives to its parts, and not the disk."""
+        with open(os.path.join(FIXTURES, f"{name}.dmg"), "rb") as f:
+            data = f.read()
+        body, trailer = data[:-512], data[-512:]
+        offset, length = struct.unpack_from(">QQ", trailer, 0xD8)
+        listing = body[offset : offset + length]
+        for old, new in labels:
+            self.assertEqual(len(old), len(new))
+            self.assertIn(old, listing)
+            # Once for each of the two names that a part has.
+            at = listing.index(old)
+            end = listing.index(b"</dict>", at)
+            listing = listing[:at] + listing[at:end].replace(old, new) + listing[end:]
+        path = os.path.join(self.folder, f"{name}-relabeled.dmg")
+        with open(path, "wb") as f:
+            f.write(body[:offset] + listing + body[offset + length :] + trailer)
+        return path
+
+    def test_second_volume_is_found_whatever_its_label(self):
+        """macOS mounts both volumes, and the first is the one that is used."""
+        hfs, fat, free = b"(Apple_HFS :", b"(DOS_FAT_16 :", b"(Apple_Free:"
+        for name, labels in (
+            ("two-gpt", [(hfs, free)]),
+            ("two-apm", [(hfs, free)]),
+            ("two-mixed", [(fat, b"(Apple_Free :")]),
+            ("two-mixed", [(hfs, free)]),
+            ("two-apfs", [(hfs, free)]),
+            ("two-apfs", [(b"(Apple_APFS :", b"(Apple_Free :")]),
+        ):
+            for changes in ([], labels):
+                with self.subTest(name, labels=changes):
+                    with self.assertRaisesRegex(DiskImageError, "not have one volume"):
+                        unpack_image(self.relabel(name, *changes), self.destination)
+                    self.assertEqual(os.listdir(self.destination), [])
+
+    def test_second_volume_on_a_disk_without_labels(self):
+        for name in ("two-gpt", "two-apm", "two-mixed", "two-apfs"):
+            with self.subTest(name):
+                parts = os.path.join(self.folder, f"{name}-parts")
+                image = os.path.join(FIXTURES, f"{name}.dmg")
+                tool = dmg._find_tool()
+                dmg._run([tool, "x", "-tdmg", f"-o{parts}", image])
+                path = os.path.join(self.folder, f"{name}.raw")
+                listed = dmg._list(dmg._Image(tool, image, ("-tdmg",)))[1]
+                with open(path, "wb") as raw:
+                    for part in listed:
+                        with open(os.path.join(parts, part.path), "rb") as f:
+                            shutil.copyfileobj(f, raw)
+                with self.assertRaisesRegex(DiskImageError, "not have one volume"):
+                    unpack_image(path, self.destination)
+
     def test_iso_9660_that_7zip_shows_differently_is_refused(self):
         for name, reason in (
             ("iso-joliet", "ISO 9660"),
@@ -639,6 +700,10 @@ esac
         patcher = patch.dict(os.environ, {"PATH": tools})
         patcher.start()
         self.addCleanup(patcher.stop)
+        found = [FoundVolume(0, kind.split()[-1].upper())]
+        patcher = patch.object(dmg, "_find_volumes", return_value=found)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def check_refused(self, reason: str) -> None:
         image = os.path.join(self.folder, "image.dmg")
@@ -666,7 +731,8 @@ esac
         with open(image, "wb"):
             pass
         self.assertEqual(
-            unpack_image(image, self.destination), Volume(self.destination, ["a"])
+            unpack_image(image, self.destination),
+            Volume(self.destination, ["a"], "APFS"),
         )
 
     def test_missing_image(self):
@@ -688,7 +754,7 @@ esac
 
     def fake_split(self, size: int, free: int, unpack: str) -> None:
         """An image with a volume of 100 bytes, in a partition with fewer."""
-        self.fake(entry("V", "drwxr-xr-x"), entry("V/a"), unpack=unpack)
+        self.fake(entry("V", "drwxr-xr-x"), entry("V/a"), kind="Dmg HFS", unpack=unpack)
         with open(os.path.join(self.folder, "listing"), "w") as f:
             f.write(
                 "--\nType = Dmg\n----\n"
@@ -783,6 +849,203 @@ esac
     def test_unknown_listing_is_refused(self):
         self.fake("Something else")
         self.check_refused("unknown entry")
+
+
+class TestFindVolumes(unittest.TestCase):
+    """Disks made by hand, for what the tools on a Mac do not make."""
+
+    SIZE = 400 * 512
+
+    def setUp(self):
+        self.disk = bytearray(self.SIZE)
+
+    def find(self, *parts: Part) -> list[tuple[int, str]]:
+        found = find_volumes(lambda at, size: bytes(self.disk[at : at + size]), parts)
+        return [(volume.start // 512, volume.kind) for volume in found]
+
+    def put(self, sector: int, kind: str) -> None:
+        at, data = {
+            "HFS": (1024, b"H+"),
+            "HFSX": (1024, b"HX"),
+            "Wrapper": (1024, b"BD"),
+            "APFS": (32, b"NXSB"),
+            "ExFAT": (0, b"\xeb\x76\x90EXFAT   "),
+            "FAT": (0, b"\xeb\x3c\x90BSD  4.4" + struct.pack("<HBHB", 512, 4, 1, 2)),
+            "ISO": (32768, b"\x01CD001"),
+        }[kind]
+        self.disk[sector * 512 + at : sector * 512 + at + len(data)] = data
+
+    def guid_map(self, *partitions: tuple[int, bool]) -> None:
+        table = bytearray(128 * 128)
+        for number, (sector, is_efi) in enumerate(partitions):
+            kind = "28732ac11ff8d211ba4b00a0c93ec93b" if is_efi else "aa" * 16
+            struct.pack_into(
+                "<16s16xQQ", table, number * 128, bytes.fromhex(kind), sector, sector
+            )
+        header = bytearray(92)
+        struct.pack_into("<8sII", header, 0, b"EFI PART", 0x10000, 92)
+        struct.pack_into("<QIII", header, 72, 2, 128, 128, zlib.crc32(table))
+        struct.pack_into("<I", header, 16, zlib.crc32(header))
+        self.disk[512 : 512 + 92] = header
+        self.disk[1024 : 1024 + len(table)] = table
+        self.mbr((0xEE, 1))
+
+    def mbr(self, *partitions: tuple[int, int]) -> None:
+        for number, (kind, sector) in enumerate(partitions):
+            struct.pack_into("<4xB3xI", self.disk, 446 + number * 16, kind, sector)
+        self.disk[510:512] = b"\x55\xaa"
+
+    def test_each_kind(self):
+        for kind, wanted in (
+            ("HFS", "HFS"),
+            ("HFSX", "HFS"),
+            ("Wrapper", "HFS"),
+            ("APFS", "APFS"),
+            ("ExFAT", "FAT"),
+            ("FAT", "FAT"),
+            ("ISO", "ISO"),
+        ):
+            with self.subTest(kind):
+                self.disk = bytearray(self.SIZE)
+                self.put(0, kind)
+                self.assertEqual(self.find(), [(0, wanted)])
+
+    def test_nothing(self):
+        self.assertEqual(self.find(), [])
+
+    def test_partition_that_the_image_does_not_list(self):
+        self.guid_map((40, False), (100, False))
+        self.put(40, "HFS")
+        self.put(100, "HFS")
+        whole = Part(0, self.SIZE)
+        self.assertEqual(self.find(whole), [(40, "HFS"), (100, "HFS")])
+
+    def test_volume_that_only_the_image_lists(self):
+        self.guid_map((40, False))
+        self.put(40, "HFS")
+        self.put(100, "HFS")
+        parts = (Part(0, 100 * 512), Part(100 * 512, 300 * 512))
+        self.assertEqual(self.find(*parts), [(40, "HFS"), (100, "HFS")])
+
+    def test_efi_partition_is_not_mounted(self):
+        self.guid_map((40, True), (100, False))
+        self.put(40, "FAT")
+        self.put(100, "HFS")
+        self.assertEqual(self.find(), [(100, "HFS")])
+        # Any other volume there is.
+        self.put(40, "HFS")
+        self.assertEqual(self.find(), [(40, "HFS"), (100, "HFS")])
+
+    def test_efi_partition_next_to_a_fat_volume_is_refused(self):
+        self.guid_map((40, True), (100, False))
+        self.put(40, "FAT")
+        self.put(100, "FAT")
+        with self.assertRaisesRegex(LayoutError, "more than one FAT"):
+            self.find()
+
+    def test_damaged_guid_map_is_refused(self):
+        self.guid_map((40, False))
+        self.put(40, "HFS")
+        for at in (0, 512, 512 + 72, 1024 + 32):
+            with self.subTest(at):
+                before = bytes(self.disk)
+                self.disk[at + (512 if at == 0 else 0)] ^= 1
+                with self.assertRaisesRegex(LayoutError, "damaged|not valid"):
+                    self.find()
+                self.disk[:] = before
+
+    def test_mbr(self):
+        self.mbr((0xAF, 40), (0x0B, 100))
+        self.put(40, "HFS")
+        self.put(100, "FAT")
+        self.assertEqual(self.find(), [(40, "HFS"), (100, "FAT")])
+
+    def test_partitions_inside_of_a_partition_are_refused(self):
+        self.mbr((0xAF, 40), (0x05, 100))
+        self.disk[100 * 512 + 446 + 4] = 0xAF
+        self.disk[100 * 512 + 446 + 8] = 1
+        self.disk[100 * 512 + 510 : 100 * 512 + 512] = b"\x55\xaa"
+        with self.assertRaisesRegex(LayoutError, "inside of a partition"):
+            self.find()
+
+    def test_apple_map_with_large_blocks(self):
+        self.disk[:4] = b"ER" + struct.pack(">H", 2048)
+        for number, first in enumerate((1, 10, 40), 1):
+            entry = struct.pack(">2sHIII", b"PM", 0, 3, first, 1)
+            self.disk[number * 2048 : number * 2048 + len(entry)] = entry
+        self.put(40, "HFS")
+        self.put(160, "HFS")
+        self.assertEqual(self.find(), [(40, "HFS"), (160, "HFS")])
+
+
+class TestImageParts(DmgTestCase):
+    def image(self, change=lambda listing: listing) -> str:
+        with open(os.path.join(FIXTURES, "hfs-zlib.dmg"), "rb") as f:
+            data = f.read()
+        trailer = bytearray(data[-512:])
+        offset, length = struct.unpack_from(">QQ", trailer, 0xD8)
+        listing = change(data[offset : offset + length])
+        struct.pack_into(">Q", trailer, 0xE0, len(listing))
+        path = os.path.join(self.folder, "changed.dmg")
+        with open(path, "wb") as f:
+            f.write(data[:offset] + listing + trailer)
+        return path
+
+    def change_table(self, change) -> str:
+        def edit(listing: bytes) -> bytes:
+            content = plistlib.loads(listing)
+            tables = content["resource-fork"]["blkx"]
+            change(tables)
+            return plistlib.dumps(content)
+
+        return self.image(edit)
+
+    def test_parts_cover_the_disk(self):
+        parts = image_parts(self.image())
+        end = 0
+        for part in parts:
+            self.assertEqual(part.start, end)
+            end += part.size
+
+    def test_no_trailer(self):
+        path = os.path.join(self.folder, "raw.dmg")
+        for data in (b"", b"x" * 2048):
+            with open(path, "wb") as f:
+                f.write(data)
+            self.assertIsNone(image_parts(path))
+
+    def test_ambiguous_lists_are_refused(self):
+        key = b"<key>blkx</key>"
+        for name, change in (
+            ("two lists", lambda x: x.replace(key, key + b"<array/>" + key)),
+            ("no list", lambda x: x.replace(key, b"<key>blkz</key>")),
+            ("comment", lambda x: x.replace(key, b"<!-- -->" + key)),
+        ):
+            with self.subTest(name):
+                self.assertNotEqual(change(key), key)
+                with self.assertRaisesRegex(LayoutError, "ambiguous"):
+                    image_parts(self.image(change))
+
+    def test_parts_that_overlap_are_refused(self):
+        path = self.change_table(lambda tables: tables.append(tables[-1]))
+        with self.assertRaisesRegex(LayoutError, "overlap"):
+            image_parts(path)
+
+    def test_gap_in_a_part_is_refused(self):
+        def change(tables):
+            data = bytearray(tables[0]["Data"])
+            struct.pack_into(">Q", data, 204 + 8, 1)
+            tables[0]["Data"] = bytes(data)
+
+        with self.assertRaisesRegex(LayoutError, "gaps or overlaps"):
+            image_parts(self.change_table(change))
+
+    def test_broken_part_is_refused(self):
+        def change(tables):
+            tables[0]["Data"] = tables[0]["Data"][:100]
+
+        with self.assertRaises(LayoutError):
+            image_parts(self.change_table(change))
 
 
 @unittest.skipIf(sys.platform == "win32", "Disk images are not supported on Windows")
