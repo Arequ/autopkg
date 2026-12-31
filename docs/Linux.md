@@ -144,6 +144,8 @@ Custom processors that run `productbuild --distribution` can use `build_product_
 
 `Unarchiver` on Linux uses Python's own zip and tar extraction. Tar extraction relies on the `tarfile` data filter and refuses to run without it. The filter had bypasses (CVE-2025-4517 and related) that were fixed in Python 3.10.18, 3.11.13, 3.12.11 and 3.13.4, so those are the recommended minimum patch levels for native extraction.
 
+Unless `USE_PYTHON_NATIVE_EXTRACTOR` is `True`, zips are unpacked as `ditto` does it: files keep their write permission for the group and others, and only the first of several zips in one file is read.
+
 ## Predicates
 
 `StopProcessingIf` evaluates its predicate with [`moof`](https://github.com/keeleysam/moof) instead of Apple's Foundation. It behaves like `NSPredicate` on the current macOS. A predicate that does not parse, or that compares things that can't be compared, is an error, as on macOS.

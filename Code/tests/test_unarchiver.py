@@ -902,6 +902,35 @@ class TestUnarchiver(unittest.TestCase):
                 self._native_run("evil.zip")
         self.assertFalse(os.path.exists(os.path.join(dest, "..", "pwned")))
 
+    def test_native_zip_reads_the_first_of_two_joined_zips(self):
+        """ditto reads from the start, and Python from the end."""
+        path = os.path.join(self.tmp_dir.name, "a.zip")
+        with open(path, "wb") as joined:
+            for name in ("first", "second"):
+                data = io.BytesIO()
+                with zipfile.ZipFile(data, "w") as zf:
+                    self._zip_add(zf, "both.txt", name.encode())
+                    self._zip_add(zf, f"{name}.txt", b"x")
+                joined.write(data.getvalue())
+        dest = self._native_run("a.zip", native="auto")
+        self.assertEqual(sorted(os.listdir(dest)), ["both.txt", "first.txt"])
+        with open(os.path.join(dest, "both.txt")) as f:
+            self.assertEqual(f.read(), "first")
+
+    @needs_posix_modes
+    def test_native_zip_keeps_group_and_other_write_as_ditto_does(self):
+        path = os.path.join(self.tmp_dir.name, "m.zip")
+        modes = {"f": 0o664, "w": 0o666, "x": 0o775, "s": 0o4755}
+        with zipfile.ZipFile(path, "w") as zf:
+            for name, mode in modes.items():
+                self._zip_add(zf, name, b"x", mode)
+            self._zip_add(zf, "d/", b"", 0o775, kind=stat.S_IFDIR)
+        dest = self._native_run("m.zip", native="auto")
+        for name, mode in {**modes, "s": 0o755, "d": 0o775}.items():
+            with self.subTest(name=name):
+                found = os.stat(os.path.join(dest, name)).st_mode
+                self.assertEqual(mode, stat.S_IMODE(found))
+
     @needs_posix_modes
     def test_native_zip_drops_group_other_write(self):
         path = os.path.join(self.tmp_dir.name, "m.zip")

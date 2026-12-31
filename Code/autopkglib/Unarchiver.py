@@ -98,11 +98,18 @@ def _find_zip_end(path: str) -> int | None:
 
 
 @contextmanager
-def _open_zip(path: str) -> Iterator[zipfile.ZipFile]:
+def _open_zip(path: str, like_ditto: bool) -> Iterator[zipfile.ZipFile]:
     """Open a zip, with any amount of other data after it, which ditto ignores too.
 
     Python only finds the end of a zip in the last 64 KB of the file.
+    If there is another zip after it, ditto reads the first one and Python the last.
     """
+    if like_ditto:
+        end = _find_zip_end(path)
+        if end is not None and end < os.path.getsize(path):
+            with _FileStart(path, end) as f, zipfile.ZipFile(f) as archive:
+                yield archive
+            return
     try:
         archive = NATIVE_EXTRACTORS["zip"](path, mode="r")
     except zipfile.BadZipFile:
@@ -322,9 +329,13 @@ class Unarchiver(Processor):
                 os.unlink(path)
 
     @staticmethod
-    def _safe_mode(mode: int, owner_bits: int) -> int:
-        """Keep rwx bits but drop setuid, sticky and group/other write."""
-        return (mode & 0o777 & ~0o022) | owner_bits
+    def _safe_mode(mode: int, owner_bits: int, like_ditto: bool) -> int:
+        """Keep rwx bits but drop setuid and sticky, as ditto does.
+
+        Unless like_ditto, this drops group/other write as well.
+        """
+        kept = 0o777 if like_ditto else 0o755
+        return (mode & kept) | owner_bits
 
     def _extract_native_zip(self, archive_path: str, destination_path: str) -> None:
         """Extract a zip keeping modes and symlinks.
@@ -333,7 +344,9 @@ class Unarchiver(Processor):
         """
         dest_real = os.path.realpath(destination_path)
         links: list[tuple[str, str]] = []
-        with _open_zip(archive_path) as archive:
+        # Recipes ask for Python to have an app without the attributes from macOS.
+        like_ditto = self.env["USE_PYTHON_NATIVE_EXTRACTOR"] == LIKE_DITTO
+        with _open_zip(archive_path, like_ditto) as archive:
             self._fix_zip_names(archive)
             members = [i for i in archive.infolist() if not i.is_dir()]
             self._remove_replaced(
@@ -341,8 +354,6 @@ class Unarchiver(Processor):
                 destination_path,
             )
             self._validate_archive_members(archive, destination_path)
-            # Recipes ask for Python to have the app without these attributes.
-            like_ditto = self.env["USE_PYTHON_NATIVE_EXTRACTOR"] == LIKE_DITTO
             moved = self._find_mac_attributes(archive) if like_ditto else {}
             for info in archive.infolist():
                 name = moved.get(info.filename, info.filename)
@@ -373,7 +384,7 @@ class Unarchiver(Processor):
                 elif info.is_dir():
                     os.makedirs(path, exist_ok=True)
                     if mode:
-                        os.chmod(path, self._safe_mode(mode, 0o700))
+                        os.chmod(path, self._safe_mode(mode, 0o700, like_ditto))
                 else:
                     os.makedirs(parent, exist_ok=True)
                     if os.path.lexists(path):
@@ -381,7 +392,7 @@ class Unarchiver(Processor):
                     with archive.open(info) as src, open(path, "wb") as dst:
                         shutil.copyfileobj(src, dst)
                     if mode:
-                        os.chmod(path, self._safe_mode(mode, 0o600))
+                        os.chmod(path, self._safe_mode(mode, 0o600, like_ditto))
         self._create_symlinks(links, dest_real)
 
     @staticmethod
