@@ -199,6 +199,33 @@ class TestXarReader(unittest.TestCase):
             with self.assertRaisesRegex(XarError, regex or ""):
                 r.read_file("m")
 
+    def test_checksum_number_without_a_name(self):
+        """Some tools write SHA-2 as a number only, and macOS reads these packages."""
+        for number, style, wanted in (
+            (3, "sha256", True),
+            (4, "sha512", True),
+            (3, "sha512", False),
+            (4, "sha256", False),
+            (3, "sha1", False),
+            (5, "sha512", False),
+        ):
+            with self.subTest(number=number, style=style):
+                size = hashlib.new(style).digest_size
+                raw = (
+                    f'<xar><toc><checksum style="{style}"><offset>0</offset>'
+                    f"<size>{size}</size></checksum></toc></xar>"
+                ).encode()
+                toc = zlib.compress(raw)
+                sizes = (len(toc), len(raw), number)
+                header = struct.pack(">4sHHQQI", b"xar!", 28, 1, *sizes)
+                data = header + toc + hashlib.new(style, toc).digest()
+                if wanted:
+                    with XarReader(self.write(data)) as reader:
+                        self.assertEqual(reader.checksum_style, style)
+                else:
+                    with self.assertRaisesRegex(XarError, "does not match the xar"):
+                        XarReader(self.write(data))
+
     def test_toc_not_xml(self):
         self.assert_open_fails(build_xar(toc_raw=b"this is not xml"))
 

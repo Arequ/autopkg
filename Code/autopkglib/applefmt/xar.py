@@ -23,6 +23,8 @@ XAR_MAGIC = b"xar!"
 _HEADER = struct.Struct(">4sHHQQI")
 _CHUNK = 1024 * 1024
 _CKSUM_NONE, _CKSUM_SHA1, _CKSUM_MD5, _CKSUM_NAMED = 0, 1, 2, 3
+# Without a name after the header, these numbers stand for SHA-2, as in newer xar.
+_CKSUM_SHA2 = {3: "sha256", 4: "sha512"}
 MAX_DECODED_SIZE = 64 * 1024 * 1024
 # Parsing a TOC costs far more memory than its size, so it has a lower cap.
 MAX_TOC_SIZE = 16 * 1024 * 1024
@@ -180,7 +182,9 @@ class XarReader:
         if header_size < _HEADER.size:
             raise XarError("Invalid xar header size")
         self._header_checksum_name = ""
-        if cksum_alg == _CKSUM_NAMED:
+        if cksum_alg in _CKSUM_SHA2 and header_size == _HEADER.size:
+            self._header_checksum_name = _CKSUM_SHA2[cksum_alg]
+        elif cksum_alg == _CKSUM_NAMED:
             extra = self._fh.read(header_size - _HEADER.size)
             self._header_checksum_name = extra.split(b"\0", 1)[0].decode(
                 "ascii", "replace"
@@ -239,6 +243,7 @@ class XarReader:
             _CKSUM_SHA1: "sha1",
             _CKSUM_MD5: "md5",
             _CKSUM_NAMED: self._header_checksum_name.lower(),
+            4: self._header_checksum_name or None,
         }.get(cksum_alg)
         if expected is None or style != expected:
             raise XarError("Checksum style does not match the xar header")
