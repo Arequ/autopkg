@@ -670,14 +670,42 @@ class TestCraftedPackages(unittest.TestCase):
         pkginfo = make_pkginfo(path, ["--postinstall_script", script])
         self.assertEqual(pkginfo["postinstall_script"], "#!/bin/sh\r\n")
 
+    def write_app(self, folder: str, info: str) -> str:
+        contents = os.path.join(folder, "A.app", "Contents")
+        os.makedirs(contents, exist_ok=True)
+        with open(os.path.join(contents, "Info.plist"), "w", encoding="utf-8") as f:
+            f.write(info)
+        return os.path.dirname(contents)
+
+    def test_info_plist_from_before_xml(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = self.write_app(
+                folder,
+                '/* old */ { CFBundleShortVersionString = "1.2"; // comment\n'
+                "CFBundleIdentifier = com.example.a; CFBundleName = 'A'; }",
+            )
+            items, _ = munkipkginfo.installs_items([app])
+        self.assertEqual(
+            items[0],
+            {
+                "CFBundleIdentifier": "com.example.a",
+                "CFBundleName": "A",
+                "CFBundleShortVersionString": "1.2",
+                "path": app,
+                "type": "application",
+                "version_comparison_key": "CFBundleShortVersionString",
+            },
+        )
+
     def test_info_plist_that_cannot_be_read(self):
         with tempfile.TemporaryDirectory() as folder:
-            contents = os.path.join(folder, "A.app", "Contents")
-            os.makedirs(contents)
-            with open(os.path.join(contents, "Info.plist"), "w") as f:
-                f.write('{ CFBundleShortVersionString = "1.2"; }')
-            with self.assertRaisesRegex(PkginfoError, "the format from before XML"):
-                munkipkginfo.installs_items([os.path.dirname(contents)])
+            app = self.write_app(folder, '{ CFBundleShortVersionString = "1.2" }')
+            with self.assertRaisesRegex(PkginfoError, "cannot be read"):
+                munkipkginfo.installs_items([app])
+
+    def test_a_dash_is_a_value(self):
+        pkginfo = make_pkginfo(COMPONENT, ["--notes", "-", "--displayname=-"])
+        self.assertEqual((pkginfo["notes"], pkginfo["display_name"]), ("-", "-"))
 
     def test_unexpected_errors_become_pkginfo_errors(self):
         with mock.patch.object(

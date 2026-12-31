@@ -147,7 +147,9 @@ def parse_options(arguments: Sequence[str]) -> dict[str, Any]:
                 f"makepkginfo option {argument!r} is unknown, or only supported on macOS"
             )
         if not equals:
-            if not remaining or str(remaining[0]).startswith("-"):
+            following = str(remaining[0]) if remaining else "--"
+            # A single dash is a value.
+            if following.startswith("-") and following != "-":
                 raise OptionError(f"makepkginfo option {name} needs a value")
             value = str(remaining.pop(0))
         elif not value:

@@ -21,6 +21,7 @@ from typing import Any
 
 from autopkglib import get_autopkg_version, is_windows
 from autopkglib.applefmt.dmg import DiskImageError, Volume, unpacked_image
+from autopkglib.applefmt.oldplist import OldPlistError, read_old_plist
 from autopkglib.applefmt.xar import XarEntry, XarError, XarReader
 from autopkglib.munkioptions import OptionError, parse_options
 from lxml import etree
@@ -736,10 +737,17 @@ def read_plist(path: str) -> dict | None:
         if not os.path.isfile(path) or os.path.getsize(path) > MAX_METADATA_SIZE:
             return None
         with open(path, "rb") as f:
-            plist = plistlib.load(f)
+            data = f.read()
+    except OSError:
+        return None
+    try:
+        plist = plistlib.loads(data)
     except Exception:
         # plistlib raises many kinds of errors, and any file may be tried here.
-        return None
+        try:
+            return read_old_plist(data)
+        except OldPlistError:
+            return None
     return plist if isinstance(plist, dict) else None
 
 
@@ -751,8 +759,8 @@ def _bundle_info(path: str) -> dict | None:
     if info is None and os.path.isfile(info_path):
         with open(info_path, "rb") as f:
             if f.read(1024).lstrip().startswith(b"{"):
-                # macOS reads this too, so Munki has the version and we would not.
-                raise PkginfoError(f"{info_path} has the format from before XML")
+                # If macOS can, Munki has the version and we would not.
+                raise PkginfoError(f"{info_path} cannot be read")
     return info
 
 
