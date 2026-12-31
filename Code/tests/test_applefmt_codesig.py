@@ -507,6 +507,16 @@ class TestBundle(CodeSignatureTestCase):
                 self.refused(self.app, "was added|not covered")
                 os.remove(self.inside(name))
 
+    def test_signature_files_that_a_program_does_not_have(self):
+        """Only bundles without a program keep their signature in these files."""
+        for name in ("CodeDirectory", "CodeSignature"):
+            for folder in ("Contents", f"{FRAMEWORK}/Versions/A"):
+                path = f"{folder}/_CodeSignature/{name}"
+                with self.subTest(path):
+                    self.write(path)
+                    self.refused(self.app, f"{name} was added")
+                    os.remove(self.inside(path))
+
     def test_sealed_file_that_looks_like_attributes(self):
         name = "Contents/Resources/._a.txt"
         self.write(name, write_appledouble({"com.example": b"x"}))
@@ -743,11 +753,18 @@ class TestBundle(CodeSignatureTestCase):
             (f"{FRAMEWORK}/Kit", "Versions/A/Resources"),
             (f"{FRAMEWORK}/Kit", "/usr/lib/dyld"),
             (f"{FRAMEWORK}/Versions/Current", "../../../Resources"),
+            (f"{FRAMEWORK}/Versions/Current", "A/"),
+            (f"{FRAMEWORK}/Versions/Current", "A//"),
+            (f"{FRAMEWORK}/Versions/Current", "A/."),
         ):
             with self.subTest(name=name, target=target):
                 self.build()
                 self.relink(name, target)
                 self.refused(self.app, ".")
+
+    def test_current_version_may_start_with_a_dot(self):
+        self.relink(f"{FRAMEWORK}/Versions/Current", "./A")
+        self.assertEqual(self.verify(self.app), NAMES)
 
     def test_links_and_files_that_replace_each_other(self):
         link = "Contents/Resources/link"
@@ -1186,6 +1203,17 @@ class TestRequirement(unittest.TestCase):
                 ),
             ):
                 parse_requirement(text)
+
+    def test_what_csreq_does_not_understand(self):
+        for text in (
+            'certificate anchor[subject.CN] = "x"',
+            "certificate anchor trusted",
+            r'identifier "a\\b"',
+            r'identifier "a\nb"',
+        ):
+            with self.subTest(text), self.assertRaises(RequirementError):
+                parse_requirement(text)
+        self.assertEqual(parse_requirement(r'identifier "a\"b"'), ("identifier", 'a"b'))
 
     def test_compiled_form(self):
         self.assertEqual(

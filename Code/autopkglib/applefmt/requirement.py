@@ -29,7 +29,7 @@ _MAX_DEPTH = 100
 _TOKEN = re.compile(
     r"""(?P<skip>\s+|/\*.*?\*/|//[^\n]*|\#[^\n]*)
     |(?P<hash>H"[0-9A-Fa-f]*")
-    |"(?P<string>(?:[^"\\]|\\.)*)"
+    |"(?P<string>(?:[^"\\]|\\")*)"
     |(?P<word>[A-Za-z0-9_][A-Za-z0-9_.\-]*)
     |(?P<sign><=|>=|[=<>!()\[\]*\-])""",
     re.DOTALL | re.VERBOSE,
@@ -84,7 +84,7 @@ class _Parser:
             kind = match.lastgroup or ""
             value = match.group(kind)
             if kind == "string":
-                value = re.sub(r"\\(.)", r"\1", value, flags=re.DOTALL)
+                value = value.replace('\\"', '"')
             if kind != "skip":
                 self._tokens.append((kind, value))
         self._tokens.reverse()
@@ -183,7 +183,7 @@ class _Parser:
         return sign * int(word)
 
     def _slot(self) -> int:
-        named = self._accept("leaf", "root", "anchor")
+        named = self._accept("leaf", "root")
         if named:
             return 0 if named == "leaf" else -1
         return self._integer()

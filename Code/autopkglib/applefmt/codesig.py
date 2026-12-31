@@ -814,11 +814,19 @@ def _is_data(path: str) -> bool:
     return stat.S_ISREG(mode) and (os.name == "nt" or not mode & 0o111)
 
 
+def _is_signed_inside(data: memoryview) -> bool:
+    """Whether code has its signature in itself, and not in files next to it."""
+    return is_macho(bytes(data[:8])) and not is_unlinked(data)
+
+
 def _check_layout(code: _Code) -> None:
     """Check that nothing lies outside the part of the bundle that is sealed."""
     top, root = code.path, code.root or ""
+    allowed = {"CodeResources"}
+    if not _is_signed_inside(_mapped(code.executable)):
+        allowed.update(_SIGNATURE_FILES.values())
     for name in _names(os.path.join(root, "_CodeSignature")):
-        if name not in ("CodeResources", *_SIGNATURE_FILES.values()):
+        if name not in allowed:
             raise CodeSignatureError(f"{root}/_CodeSignature/{name} was added")
     if root == top:
         return
@@ -908,6 +916,13 @@ def _open_code(path: str, strict: bool = True) -> _Code:
         # Only codesign --strict minds if this is a copy of the version, not a link.
         if not inside or (strict and not os.path.islink(current)):
             raise CodeSignatureError(f"{path} has a current version somewhere else")
+        if os.path.islink(current) and os.path.basename(os.readlink(current)) in (
+            "",
+            ".",
+        ):
+            raise CodeSignatureError(
+                f"{path} has a current version that ends in a slash"
+            )
         plists = ["Resources/Info.plist", "Info.plist"]
     else:
         root = path
@@ -969,7 +984,7 @@ def _signatures(
 ) -> Iterator[tuple[dict[int, bytes], memoryview, bytes | None]]:
     """Return each signature's parts, the code it covers and its Info.plist."""
     info = None if code.info_path is None else _read_file(code.info_path)
-    if is_macho(bytes(data[:8])) and not is_unlinked(data):
+    if _is_signed_inside(data):
         try:
             slices: list[Slice] = read_slices(data)
         except MachOError as err:
