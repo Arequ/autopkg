@@ -40,6 +40,17 @@ _NOBODY = 99
 # These are about the Mac that a file was on before.
 # "._" files also store the first one differently, so a copy of it would not be valid.
 _LOCAL_ATTRIBUTES = ("com.apple.quarantine", "com.apple.macl", "com.apple.provenance")
+# Folders that macOS shows as a single file. hdiutil puts these on the volume whole,
+# and only the contents of other folders.
+_BUNDLES = frozenset(
+    ".action .app .appex .bundle .dext .kext .mdimporter .mpkg .photoslibrary .pkg"
+    " .plugin .prefpane .qlgenerator .rtfd .saver .service .systemextension .wdgt"
+    " .workflow .xpc".split()
+)
+
+
+def _is_bundle(path: str) -> bool:
+    return os.path.splitext(path)[1].lower() in _BUNDLES
 
 
 @dataclass
@@ -61,11 +72,13 @@ class _Job:
     @property
     def is_folder(self) -> bool:
         """Whether the source is the volume, and not the only thing on it."""
-        return os.path.isdir(self.source) and not self.source.endswith(".app")
+        return os.path.isdir(self.source) and not _is_bundle(self.source)
 
     @property
     def volume_name(self) -> str:
-        return os.path.basename(self.source).removesuffix(".app")
+        name = os.path.basename(self.source)
+        is_bundle = os.path.isdir(self.source) and _is_bundle(name)
+        return os.path.splitext(name)[0] if is_bundle else name
 
     @property
     def mode(self) -> str:

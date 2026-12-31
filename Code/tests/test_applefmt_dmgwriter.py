@@ -108,6 +108,21 @@ class ToolTests:
                     self.check_volume_name(volume, volume_name)
                     self.assertEqual(volume.names, [name])
 
+    def test_bundles_go_on_the_volume_whole(self):
+        """hdiutil does this for what the Finder shows as one item."""
+        for name, volume_name, names in (
+            ("Test.pkg", "Test", ["Test.pkg"]),
+            ("Test.prefPane", "Test", ["Test.prefPane"]),
+            ("Test.App", "Test", ["Test.App"]),
+            ("Test.framework", "Test.framework", ["Contents"]),
+        ):
+            with self.subTest(name=name):
+                self.write(name, "Contents", "file")
+                self.create(os.path.join(self.source, name))
+                with unpacked_image(self.image) as volume:
+                    self.check_volume_name(volume, volume_name)
+                    self.assertEqual(volume.names, names)
+
     def test_many_files(self):
         for number in range(3000):
             self.write(f"{number % 30}", f"a file with a long name {number:060}")

@@ -130,6 +130,8 @@ These can be set in a recipe or an override, with `--key`, or in the environment
 
 The finished image is unpacked with 7-Zip, or with `hfstar` for HFS+, and compared with its source, and is deleted if anything differs. These raise an error: file names with a line break, file names with a colon on HFS+, and names in the same folder that differ only in case or in how accents are stored. Quarantine information in `._` files is always left out.
 
+As with `hdiutil`, a `dmg_root` that macOS shows as a single file, such as an app, a preference pane or a bundle-style package, goes on the volume whole. For any other folder, only its contents do.
+
 ## Building packages
 
 `PkgCreator` and `AppPkgCreator` build packages in pure Python on Linux, without `autopkgserver` or root. The packages have the same file list, installed size and bundle information as the ones `pkgbuild` makes on macOS. A few things differ from macOS:
