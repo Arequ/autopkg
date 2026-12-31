@@ -8,6 +8,7 @@ import tempfile
 import unittest
 import zipfile
 import zlib
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
@@ -191,6 +192,38 @@ class TestPackageSignature(unittest.TestCase):
                     "TOC checksum does not match the table of contents$",
                 ):
                     self.verify(tampered)
+
+    def test_changed_member_raises(self):
+        """The signature covers the list of checksums, not the files themselves."""
+        for kinds in (("RSA",), ("CMS",)):
+            path = self.signed(name=f"{kinds[0]}.pkg", kinds=kinds)
+            with XarReader(path) as reader:
+                members = [e for e in reader.entries() if e.data and e.data.length]
+                start = reader.heap_start
+            self.assertGreater(len(members), 1)
+            with open(path, "rb") as f:
+                original = f.read()
+            for member in members:
+                with self.subTest(kinds=kinds, member=member.path):
+                    data = bytearray(original)
+                    data[start + member.data.offset + member.data.length // 2] ^= 1
+                    changed = os.path.join(self.tmp, "changed.pkg")
+                    with open(changed, "wb") as f:
+                        f.write(data)
+                    with self.assertRaisesRegex(SignatureError, "changed after"):
+                        self.verify(changed)
+
+    def test_member_without_a_checksum_raises(self):
+        checked = XarReader._parse_data
+
+        def unchecked(node):
+            data = checked(node)
+            return data and replace(data, archived_checksum=("", ""))
+
+        path = self.signed()
+        with mock.patch.object(XarReader, "_parse_data", staticmethod(unchecked)):
+            with self.assertRaisesRegex(SignatureError, "no archived checksum"):
+                self.verify(path)
 
     def test_tampered_signature_bytes_raise(self):
         for kind in ("RSA", "CMS"):

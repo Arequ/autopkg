@@ -3,6 +3,7 @@
 
 verify_package_signature() checks the TOC checksum and the CMS signature.
 Packages without one can have an RSA signature, which is checked instead.
+The checksums in the TOC are then compared with the package's contents.
 It returns the certificate common names from leaf to root.
 That is the list pkgutil --check-signature prints.
 The CMS signature may carry a trusted RFC 3161 timestamp.
@@ -189,7 +190,9 @@ def _verify_reader(
     # Like pkgutil, use only the CMS signature if there is one. Some packages have an
     # RSA signature next to it that signs something else than the checksum.
     if "CMS" not in found:
-        return _verify_rsa(*found["RSA"], stored, style, anchors, at or now)
+        names = _verify_rsa(*found["RSA"], stored, style, anchors, at or now)
+        _check_contents(reader)
+        return names
     signer, certs = _package_signer(*found["CMS"])
     # A broken timestamp is an error, even if at says which time to use.
     stamped = _signer_timestamp(signer, anchors)
@@ -200,7 +203,46 @@ def _verify_reader(
     leaf = _verify_signer(
         signer, certs, "data", stored, "the TOC checksum", needs_attributes=False
     )
-    return _chain_names(leaf, certs, anchors, when or now)
+    names = _chain_names(leaf, certs, anchors, when or now)
+    _check_contents(reader)
+    return names
+
+
+class _Discard:
+    """A stream that drops what is written to it."""
+
+    def write(self, chunk: bytes) -> int:
+        return len(chunk)
+
+
+def _check_contents(reader: XarReader) -> None:
+    """Compare every member's stored bytes with its checksum in the TOC.
+
+    The signature covers the TOC, so only this ties it to the files themselves.
+    """
+    checked = set()
+    for entry in reader.entries():
+        data = entry.data
+        if data is None:
+            continue
+        style, expected = data.archived_checksum
+        if not style or not expected:
+            raise SignatureError(f"{entry.path} has no archived checksum to verify")
+        if style not in _CHECKSUM_STYLES:
+            raise SignatureError(
+                f"{entry.path} has an unsupported checksum style: {style!r}"
+            )
+        # Hard-linked members can share their data, which is only read once.
+        stored = (data.offset, data.length, style, expected)
+        if stored in checked:
+            continue
+        try:
+            reader.copy_stored(entry, _Discard())
+        except XarError as err:
+            raise SignatureError(
+                f"{entry.path} was changed after the package was signed: {err}"
+            ) from err
+        checked.add(stored)
 
 
 def _verify_rsa(sig: XarSignature, blob, stored, style, anchors, at) -> list[str]:
